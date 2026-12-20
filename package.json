@@ -1,6 +1,6 @@
 {
   "name": "node-security-check",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "AST-powered backend security auditor for Node.js, Express, Fastify, Hono, and NestJS — detects SQL injection, SSRF, command injection, path traversal, weak JWT/crypto, insecure CORS, and hardcoded secrets with SARIF output.",
   "keywords": [
     "nodejs",

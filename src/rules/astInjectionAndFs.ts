@@ -2,6 +2,7 @@ import * as ts from 'typescript';
 import {
   getNodeLocation,
   getObjectProperty,
+  isDirectRequestCollection,
   isDynamicStringExpression,
   referencesRequestInput,
   walkAst,
@@ -12,6 +13,18 @@ const SQL_KEYWORD_PATTERN =
   /\b(?:SELECT|INSERT|UPDATE|DELETE|DROP|ALTER|MERGE)\b/i;
 
 const SQL_METHODS = new Set(['query', 'execute', '$queryRawUnsafe', '$executeRawUnsafe', 'raw']);
+const NOSQL_METHODS = new Set([
+  'find',
+  'findOne',
+  'findOneAndUpdate',
+  'findOneAndDelete',
+  'findOneAndReplace',
+  'updateOne',
+  'updateMany',
+  'deleteOne',
+  'deleteMany',
+  'countDocuments',
+]);
 const SHELL_EXEC_FNS = new Set(['exec', 'execSync']);
 const HTTP_CLIENT_METHODS = new Set(['get', 'post', 'put', 'delete', 'patch', 'request']);
 const FS_DANGEROUS_METHODS = new Set([
@@ -344,7 +357,67 @@ function checkDynamicCodeAndRegExp(
   return null;
 }
 
-/** Runs AST checks for SQLi, command injection, SSRF, path traversal, ReDoS, and prototype pollution. */
+function hasUnsafeMongoWhere(
+  filterArg: ts.ObjectLiteralExpression,
+  sourceFile: ts.SourceFile
+): boolean {
+  const whereProp = getObjectProperty(filterArg, '$where');
+  if (!whereProp || !ts.isPropertyAssignment(whereProp)) {
+    return false;
+  }
+  return (
+    isDynamicStringExpression(whereProp.initializer) ||
+    referencesRequestInput(whereProp.initializer, sourceFile)
+  );
+}
+
+function checkNoSqlInjection(
+  node: ts.CallExpression,
+  ctx: SourceRuleContext,
+  lines: readonly string[]
+): SecurityFinding | null {
+  if (!ts.isPropertyAccessExpression(node.expression)) {
+    return null;
+  }
+  const method = node.expression.name.text;
+  if (!NOSQL_METHODS.has(method)) {
+    return null;
+  }
+
+  const filterArg = node.arguments[0];
+  if (!filterArg) {
+    return null;
+  }
+
+  const directCollection = isDirectRequestCollection(filterArg, ctx.sourceFile);
+  const unsafeWhere =
+    ts.isObjectLiteralExpression(filterArg) &&
+    hasUnsafeMongoWhere(filterArg, ctx.sourceFile);
+
+  if (!directCollection && !unsafeWhere) {
+    return null;
+  }
+
+  const loc = getNodeLocation(ctx.sourceFile, node, lines);
+  return {
+    ruleId: 'NODE015',
+    title: 'NoSQL Injection via Unsanitized Query Filter',
+    severity: 'high',
+    category: 'injection',
+    filePath: ctx.file.relativePath,
+    line: loc.line,
+    column: loc.column,
+    snippet: loc.snippet,
+    message: unsafeWhere
+      ? `.${method}() uses a dynamic $where operator, enabling JavaScript/NoSQL injection.`
+      : `.${method}() passes raw request input directly as a database filter, allowing $ne/$gt operator injection.`,
+    recommendation:
+      'Validate and coerce input fields with Zod/Joi into explicit primitive values before building the query filter.',
+    fixExample: `const { email } = loginSchema.parse(req.body);\nawait User.findOne({ email: String(email) });`,
+  };
+}
+
+/** Runs AST checks for SQLi, command injection, SSRF, path traversal, ReDoS, NoSQLi, and prototype pollution. */
 export function runInjectionAndFsRules(
   ctx: SourceRuleContext
 ): SecurityFinding[] {
@@ -372,6 +445,9 @@ export function runInjectionAndFsRules(
 
     const fsFinding = checkPathTraversal(node, ctx, lines);
     if (fsFinding) findings.push(fsFinding);
+
+    const noSqlFinding = checkNoSqlInjection(node, ctx, lines);
+    if (noSqlFinding) findings.push(noSqlFinding);
   });
 
   return findings;

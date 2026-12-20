@@ -1,9 +1,20 @@
 import * as ts from 'typescript';
-import { getNodeLocation, getObjectProperty, walkAst } from '../astUtils.js';
+import {
+  getNodeLocation,
+  getObjectProperty,
+  referencesRequestInput,
+  walkAst,
+} from '../astUtils.js';
 import type { SecurityFinding, SourceRuleContext } from '../types.js';
 
 const WEAK_HASH_ALGOS = new Set(['md5', 'sha1']);
 const SENSITIVE_RANDOM_CONTEXT = /(token|secret|session|otp|reset|key|nonce|password)/i;
+const REDIRECT_RECEIVER_PATTERN = /\b(?:res|response|reply|ctx|c)\b/i;
+const ROUTE_METHODS = new Set(['post', 'put', 'patch', 'all', 'use']);
+const ROUTE_RECEIVER_PATTERN = /\b(?:app|router|fastify|server|route)\b/i;
+const AUTH_ROUTE_PATH_PATTERN =
+  /\/(?:login|signin|sign-in|register|signup|sign-up|auth|token|forgot-password|reset-password|otp|verify-otp)\b/i;
+const RATE_LIMIT_MENTION_PATTERN = /(?:rateLimit|rateLimiter|limiter|throttle|slowDown)/i;
 
 function checkCorsCall(
   node: ts.CallExpression,
@@ -267,7 +278,103 @@ function checkCookieCall(
   };
 }
 
-/** Runs AST checks for CORS, JWT, TLS verification, weak crypto, Express Helmet, and cookies. */
+function checkOpenRedirect(
+  node: ts.CallExpression,
+  ctx: SourceRuleContext,
+  lines: readonly string[]
+): SecurityFinding | null {
+  if (
+    !ts.isPropertyAccessExpression(node.expression) ||
+    node.expression.name.text !== 'redirect'
+  ) {
+    return null;
+  }
+
+  const receiverText = node.expression.expression.getText(ctx.sourceFile);
+  if (!REDIRECT_RECEIVER_PATTERN.test(receiverText)) {
+    return null;
+  }
+
+  const targetArg =
+    node.arguments.length >= 2 && node.arguments[0] && ts.isNumericLiteral(node.arguments[0])
+      ? node.arguments[1]
+      : node.arguments[0];
+
+  if (!referencesRequestInput(targetArg, ctx.sourceFile)) {
+    return null;
+  }
+
+  if (/\b(?:safeRedirect|ALLOWED_REDIRECT_HOSTS)\b/i.test(ctx.content)) {
+    return null;
+  }
+
+  const loc = getNodeLocation(ctx.sourceFile, node, lines);
+  return {
+    ruleId: 'NODE014',
+    title: 'Open Redirect via Unvalidated Request Input',
+    severity: 'high',
+    category: 'http-security',
+    filePath: ctx.file.relativePath,
+    line: loc.line,
+    column: loc.column,
+    snippet: loc.snippet,
+    message:
+      'redirect() receives unvalidated request input, allowing attackers to redirect users to malicious domains.',
+    recommendation:
+      'Restrict redirects to relative paths starting with "/" (and not "//") or verify against an explicit host allowlist.',
+    fixExample: `const next = typeof req.query.next === 'string' && req.query.next.startsWith('/') && !req.query.next.startsWith('//') ? req.query.next : '/';\nres.redirect(next);`,
+  };
+}
+
+function checkAuthRouteRateLimit(
+  node: ts.CallExpression,
+  ctx: SourceRuleContext,
+  lines: readonly string[]
+): SecurityFinding | null {
+  if (
+    ctx.profile.hasRateLimit ||
+    RATE_LIMIT_MENTION_PATTERN.test(ctx.content) ||
+    !ts.isPropertyAccessExpression(node.expression)
+  ) {
+    return null;
+  }
+
+  const method = node.expression.name.text;
+  const receiver = node.expression.expression.getText(ctx.sourceFile);
+  if (!ROUTE_METHODS.has(method) || !ROUTE_RECEIVER_PATTERN.test(receiver)) {
+    return null;
+  }
+
+  const pathArg = node.arguments[0];
+  if (
+    !pathArg ||
+    (!ts.isStringLiteral(pathArg) && !ts.isNoSubstitutionTemplateLiteral(pathArg))
+  ) {
+    return null;
+  }
+
+  if (!AUTH_ROUTE_PATH_PATTERN.test(pathArg.text)) {
+    return null;
+  }
+
+  const loc = getNodeLocation(ctx.sourceFile, node, lines);
+  return {
+    ruleId: 'NODE016',
+    title: 'Authentication Route Missing Rate Limiting',
+    severity: 'medium',
+    category: 'http-security',
+    filePath: ctx.file.relativePath,
+    line: loc.line,
+    column: loc.column,
+    snippet: loc.snippet,
+    message: `Sensitive authentication route "${pathArg.text}" has no detected rate-limiting middleware.`,
+    recommendation:
+      'Protect login, signup, and password-reset routes with express-rate-limit, @fastify/rate-limit, or @nestjs/throttler.',
+    fixExample: `import rateLimit from 'express-rate-limit';\nconst authLimiter = rateLimit({ windowMs: 15 * 60 * 1000, max: 10 });\napp.post('${pathArg.text}', authLimiter, handler);`,
+  };
+}
+
+/** Runs AST checks for CORS, JWT, TLS verification, weak crypto, Express Helmet, cookies, redirects, and auth rate limits. */
 export function runAuthAndHttpRules(
   ctx: SourceRuleContext
 ): SecurityFinding[] {
@@ -278,6 +385,7 @@ export function runAuthAndHttpRules(
   let usesHelmetOrDisabledPoweredBy = /\bhelmet\s*\(|disable\s*\(\s*['"]x-powered-by['"]\s*\)/.test(
     ctx.content
   );
+  let reportedMissingRateLimit = false;
 
   walkAst(ctx.sourceFile, (node) => {
     if (
@@ -355,6 +463,17 @@ export function runAuthAndHttpRules(
 
     const cookieFinding = checkCookieCall(node, ctx, lines);
     if (cookieFinding) findings.push(cookieFinding);
+
+    const redirectFinding = checkOpenRedirect(node, ctx, lines);
+    if (redirectFinding) findings.push(redirectFinding);
+
+    if (!reportedMissingRateLimit) {
+      const rateLimitFinding = checkAuthRouteRateLimit(node, ctx, lines);
+      if (rateLimitFinding) {
+        findings.push(rateLimitFinding);
+        reportedMissingRateLimit = true;
+      }
+    }
   });
 
   if (expressInitNode && !usesHelmetOrDisabledPoweredBy && !ctx.profile.hasHelmet) {

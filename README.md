@@ -24,7 +24,7 @@
 - [Built-in Security Rules](#built-in-security-rules)
 - [Fix Examples (Before → After)](#fix-examples-before--after)
 - [CLI Options](#cli-options)
-- [Inline Suppressions & Configuration](#inline-suppressions--configuration)
+- [Inline Suppressions, Baselines & Custom Rules](#inline-suppressions-baselines--custom-rules)
 - [CI/CD & Pre-commit Setup](#cicd--pre-commit-setup)
 - [Programmatic API](#programmatic-api)
 - [Troubleshooting](#troubleshooting)
@@ -172,10 +172,14 @@ Findings: 3 total (1 critical, 1 high, 1 medium, 0 low)
 | `NODE011` | `medium` | HTTP | Express app missing `helmet()` or `disable('x-powered-by')`. | — |
 | `NODE012` | `medium` | HTTP | `res.cookie()` explicitly disabling `httpOnly` or `secure`. | — |
 | `NODE013` | `medium` | Injection | `Object.assign(target, req.body)` prototype pollution risk. | — |
+| `NODE014` | `high` | HTTP | Open redirect in `res.redirect()`, `reply.redirect()`, or `c.redirect()` with request input. | — |
+| `NODE015` | `high` | Injection | NoSQL injection via raw `req.body`/`req.query` filters or dynamic `$where` queries. | — |
+| `NODE016` | `medium` | HTTP | Authentication routes (`/login`, `/register`, `/reset-password`) missing rate-limit middleware. | — |
 | `SEC001` | `critical` | Secrets | Hardcoded Private Keys, AWS `AKIA`, Stripe `sk_live_`, GitHub/OpenAI/Slack keys, DB URIs with passwords. | — |
+| `ENV001` | `high` | Secrets | `.env` files containing live keys, weak placeholder secrets, or `NODE_TLS_REJECT_UNAUTHORIZED=0`. | — |
 | `NET001` | `medium` | HTTP | Non-localhost cleartext `http://` endpoints. | — |
 | `GIT001` | `high` | Git | `.gitignore` missing `.env` / `.env*.local` rules. | Yes |
-| `DOCKER001` | `medium` | Container | `Dockerfile` running as `root` or missing `USER`. | — |
+| `DOCKER001` | `medium` | Container | `Dockerfile` running as `root` or missing `USER`. | Yes (Node images) |
 
 List all rules from the CLI anytime:
 
@@ -242,21 +246,27 @@ app.use(cors({ origin: ['https://app.example.com'], credentials: true }));
 node-security-check [dir] [options]
 
 Options:
-  --format <pretty|json|sarif>              Output format (default: pretty)
+  --format <pretty|json|sarif|markdown>     Output format (default: pretty)
+  -o, --output <path>                       Write formatted report to a file
   --fail-on <critical|high|medium|low|none> Exit code 1 threshold (default: high)
+  --min-score <0-100>                       Fail if Security Score is below threshold
   --fix                                     Apply safe automatic fixes
   --dry-run                                 Preview auto-fixes without writing files
+  --baseline <path>                         Suppress findings recorded in a baseline file
+  --save-baseline [path]                    Save findings baseline (default: .nodesec-baseline.json)
   --ignore <rule1,rule2>                    Comma-separated rule IDs to skip
   --only <rule1,rule2>                      Run only specific rule IDs
   --config <path>                           Custom JSON config file path
+  --init                                    Create a starter node-security-check.config.json
   --rules                                   List all built-in security rules
   --no-color                                Disable ANSI colors
+  -v, --version                             Print package version
   -h, --help                                Show help
 ```
 
 ---
 
-## Inline Suppressions & Configuration
+## Inline Suppressions, Baselines & Custom Rules
 
 Suppress intentional lines in TypeScript/JavaScript or Dockerfile:
 
@@ -270,13 +280,40 @@ const internalAgent = new https.Agent({ rejectUnauthorized: false });
 FROM node:22-alpine
 ```
 
-Or create `node-security-check.config.json` (or `.nodesecrc.json`) in your project root:
+### Baseline Mode (Adopt Incrementally in Existing Repos)
+
+Capture existing findings once and fail CI only on **new** vulnerabilities:
+
+```bash
+# 1. Save a baseline snapshot
+pnpm exec nodesec . --save-baseline .nodesec-baseline.json
+
+# 2. Enforce on PRs (only newly introduced findings trigger failure)
+pnpm exec nodesec . --baseline .nodesec-baseline.json --fail-on high --min-score 80
+```
+
+### Configuration & Custom Rules
+
+Scaffold a starter config with `pnpm exec nodesec --init`, or create `node-security-check.config.json` (or `.nodesecrc.json`):
 
 ```json
 {
   "ignoreRules": ["NET001"],
   "ignorePaths": ["scripts", "fixtures"],
-  "failOn": "high"
+  "failOn": "high",
+  "minScore": 75,
+  "baseline": ".nodesec-baseline.json",
+  "customRules": [
+    {
+      "id": "CUSTOM001",
+      "title": "Deprecated legacyTokenHelper usage",
+      "severity": "high",
+      "pattern": "legacyTokenHelper\\s*\\(",
+      "message": "Use signAccessToken() instead of legacyTokenHelper().",
+      "recommendation": "Migrate callers to signAccessToken() with RS256.",
+      "fileExtensions": [".ts", ".js"]
+    }
+  ]
 }
 ```
 
@@ -284,7 +321,7 @@ Or create `node-security-check.config.json` (or `.nodesecrc.json`) in your proje
 
 ## CI/CD & Pre-commit Setup
 
-### GitHub Actions (SARIF Code Scanning)
+### GitHub Actions (SARIF & Step Summary Markdown)
 
 ```yaml
 name: Node Security Check
@@ -301,8 +338,10 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 22
-      - run: pnpm dlx node-security-check . --format sarif --fail-on none > nodesec.sarif
+      - run: pnpm dlx node-security-check . --format sarif --fail-on none -o nodesec.sarif
+      - run: pnpm dlx node-security-check . --format markdown --fail-on high -o "$GITHUB_STEP_SUMMARY"
       - uses: github/codeql-action/upload-sarif@v3
+        if: always()
         with:
           sarif_file: nodesec.sarif
 ```
@@ -320,23 +359,29 @@ pnpm exec node-security-check . --fail-on critical
 ```ts
 import {
   applyFixes,
-  exceedsFailThreshold,
+  evaluateScanPolicy,
+  formatMarkdownReport,
   formatPrettyReport,
+  saveBaseline,
   scanNodeProject,
 } from 'node-security-check';
 
 const report = scanNodeProject({
   rootDir: process.cwd(),
   ignoreRules: ['NET001'],
+  baselinePath: '.nodesec-baseline.json',
 });
 
 console.log(formatPrettyReport(report));
+console.log(formatMarkdownReport(report));
 
 if (report.summary.fixable > 0) {
   applyFixes({ rootDir: process.cwd(), findings: report.findings });
 }
 
-if (exceedsFailThreshold(report.findings, 'high')) {
+const policy = evaluateScanPolicy(report, { failOn: 'high', minScore: 80 });
+if (!policy.passed) {
+  console.error(policy.reasons.join('\n'));
   process.exit(1);
 }
 ```

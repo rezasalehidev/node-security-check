@@ -24,7 +24,7 @@ export type NodeFramework =
   | 'node';
 
 /** Supported CLI output formats. */
-export type OutputFormat = 'pretty' | 'json' | 'sarif';
+export type OutputFormat = 'pretty' | 'json' | 'sarif' | 'markdown';
 
 /** Fail threshold for CI exit codes. */
 export type FailThreshold = Severity | 'none';
@@ -84,11 +84,28 @@ export interface SourceRuleContext {
   profile: NodeProjectProfile;
 }
 
+/** User-defined pattern rule declared in config or programmatic options. */
+export interface CustomRuleConfig {
+  id: string;
+  title: string;
+  severity: Severity;
+  category?: RuleCategory;
+  pattern: string;
+  flags?: string;
+  message: string;
+  recommendation?: string;
+  fixExample?: string;
+  fileExtensions?: string[];
+}
+
 /** Optional config file (`node-security-check.config.json` / `.nodesecrc.json`). */
 export interface NodeSecurityConfig {
   ignoreRules?: string[];
   ignorePaths?: string[];
   failOn?: FailThreshold;
+  minScore?: number;
+  baseline?: string;
+  customRules?: CustomRuleConfig[];
 }
 
 /** Options accepted by `scanNodeProject`. */
@@ -98,6 +115,45 @@ export interface ScanOptions {
   ignorePaths?: string[];
   onlyRules?: string[];
   configPath?: string;
+  baselinePath?: string;
+  baseline?: SecurityBaseline;
+  customRules?: CustomRuleConfig[];
+}
+
+/** A single baselined finding entry identified by a deterministic fingerprint. */
+export interface BaselineEntry {
+  fingerprint: string;
+  ruleId: string;
+  filePath: string;
+  severity: Severity;
+  snippet: string;
+}
+
+/** Persisted security baseline file format. */
+export interface SecurityBaseline {
+  version: 1;
+  generatedAt: string;
+  entries: BaselineEntry[];
+}
+
+/** Policy gate evaluation parameters. */
+export interface ScanPolicyOptions {
+  failOn?: FailThreshold;
+  minScore?: number;
+}
+
+/** Result of evaluating a scan report against CI policy gates. */
+export interface PolicyEvaluationResult {
+  passed: boolean;
+  failedThreshold: boolean;
+  failedMinScore: boolean;
+  reasons: string[];
+}
+
+/** Result returned by `initConfigFile`. */
+export interface InitConfigResult {
+  created: boolean;
+  filePath: string;
 }
 
 /** Summary metrics and score for a scan run. */
@@ -108,6 +164,7 @@ export interface ScanSummary {
   medium: number;
   low: number;
   fixable: number;
+  baselinedCount?: number;
   score: number;
   grade: 'A' | 'B' | 'C' | 'D' | 'F';
   filesScanned: number;

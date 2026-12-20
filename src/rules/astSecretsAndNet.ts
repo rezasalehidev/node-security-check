@@ -6,7 +6,7 @@ const HTTP_URL_WITH_HOST_PATTERN = /^http:\/\/[a-z0-9.-]+/i;
 const ALLOWED_HTTP_HOST_PATTERN =
   /^http:\/\/(localhost|127\.0\.0\.1|0\.0\.0\.0|\[::1\]|schemas\.android\.com|www\.w3\.org|example\.com|[a-z0-9-]+\.svc\.cluster\.local)(:|\/|$)/i;
 
-const SECRET_PATTERNS: ReadonlyArray<{ label: string; regex: RegExp }> = [
+export const SECRET_PATTERNS: ReadonlyArray<{ label: string; regex: RegExp }> = [
   {
     label: 'Private Key',
     regex: /-----BEGIN (?:RSA |EC |DSA |OPENSSH )?PRIVATE KEY-----/,

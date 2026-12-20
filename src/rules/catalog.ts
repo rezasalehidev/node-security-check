@@ -107,12 +107,44 @@ export const RULE_DEFINITIONS: readonly RuleDefinition[] = [
       'Merging raw req.body via Object.assign without picking allowlisted fields risks prototype pollution.',
   },
   {
+    id: 'NODE014',
+    title: 'Open Redirect via Unvalidated Request Input',
+    severity: 'high',
+    category: 'http-security',
+    description:
+      'Passing request-controlled URLs directly into res.redirect() or ctx.redirect() enables phishing redirects.',
+  },
+  {
+    id: 'NODE015',
+    title: 'NoSQL Injection via Unsanitized Query Filter',
+    severity: 'high',
+    category: 'injection',
+    description:
+      'Passing raw req.body/req.query objects or dynamic $where expressions into MongoDB/Mongoose queries allows operator injection.',
+  },
+  {
+    id: 'NODE016',
+    title: 'Authentication Route Missing Rate Limiting',
+    severity: 'medium',
+    category: 'http-security',
+    description:
+      'Login, registration, or password-reset endpoints exposed without rate-limiting middleware are vulnerable to brute-force attacks.',
+  },
+  {
     id: 'SEC001',
     title: 'Hardcoded Secret, Private Key, or Database Password',
     severity: 'critical',
     category: 'secrets',
     description:
       'API keys, private keys, or credential-bearing connection strings hardcoded in backend source files.',
+  },
+  {
+    id: 'ENV001',
+    title: 'Insecure .env Secret or TLS Bypass Configuration',
+    severity: 'high',
+    category: 'secrets',
+    description:
+      '.env file contains live cloud/API credentials, weak placeholder secrets, or NODE_TLS_REJECT_UNAUTHORIZED=0.',
   },
   {
     id: 'NET001',

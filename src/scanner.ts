@@ -1,20 +1,27 @@
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { parseSourceAst } from './astUtils.js';
+import { filterFindingsByBaseline, loadBaseline } from './baseline.js';
 import { detectNodeProject } from './detector.js';
 import { runAuthAndHttpRules } from './rules/astAuthAndHttp.js';
 import { runInjectionAndFsRules } from './rules/astInjectionAndFs.js';
 import { runSecretsAndNetworkRules } from './rules/astSecretsAndNet.js';
-import { scanDockerfile, scanGitignore } from './rules/configAndDocker.js';
+import { scanDockerfile, scanEnvFile, scanGitignore } from './rules/configAndDocker.js';
+import { runCustomRules } from './rules/customRules.js';
 import { isFindingSuppressed } from './suppressions.js';
 import type {
+  CustomRuleConfig,
   FailThreshold,
+  InitConfigResult,
   NodeProjectProfile,
   NodeSecurityConfig,
+  PolicyEvaluationResult,
   ScanOptions,
+  ScanPolicyOptions,
   ScannedFile,
   ScanReport,
   ScanSummary,
+  SecurityBaseline,
   SecurityFinding,
   Severity,
 } from './types.js';
@@ -64,7 +71,8 @@ export function loadNodeSecurityConfig(
 
 function scanSingleFile(
   file: ScannedFile,
-  profile: NodeProjectProfile
+  profile: NodeProjectProfile,
+  customRules: readonly CustomRuleConfig[]
 ): SecurityFinding[] {
   let content: string;
   try {
@@ -81,11 +89,14 @@ function scanSingleFile(
       ...runInjectionAndFsRules(ctx),
       ...runAuthAndHttpRules(ctx),
       ...runSecretsAndNetworkRules(ctx),
+      ...runCustomRules(file, content, customRules),
     ];
   } else if (file.kind === 'gitignore') {
     rawFindings = scanGitignore(file, content);
   } else if (file.kind === 'dockerfile') {
     rawFindings = scanDockerfile(file, content);
+  } else if (file.kind === 'env') {
+    rawFindings = scanEnvFile(file, content);
   }
 
   const lines = content.split(/\r?\n/);
@@ -105,7 +116,8 @@ function computeGrade(score: number): ScanSummary['grade'] {
 function buildSummary(
   findings: readonly SecurityFinding[],
   filesScanned: number,
-  durationMs: number
+  durationMs: number,
+  baselinedCount?: number
 ): ScanSummary {
   let critical = 0;
   let high = 0;
@@ -124,7 +136,7 @@ function buildSummary(
   }
 
   const score = Math.max(0, 100 - penalty);
-  return {
+  const summary: ScanSummary = {
     total: findings.length,
     critical,
     high,
@@ -136,6 +148,12 @@ function buildSummary(
     filesScanned,
     durationMs,
   };
+
+  if (baselinedCount !== undefined) {
+    summary.baselinedCount = baselinedCount;
+  }
+
+  return summary;
 }
 
 /** Returns true when any finding meets or exceeds `threshold`. */
@@ -148,6 +166,70 @@ export function exceedsFailThreshold(
   }
   const minWeight = SEVERITY_ORDER[threshold];
   return findings.some((f) => SEVERITY_ORDER[f.severity] >= minWeight);
+}
+
+/** Evaluates a scan report against both severity fail-on and minimum score policies. */
+export function evaluateScanPolicy(
+  report: ScanReport,
+  policy: ScanPolicyOptions
+): PolicyEvaluationResult {
+  const failOn = policy.failOn ?? 'high';
+  const failedThreshold = exceedsFailThreshold(report.findings, failOn);
+  const failedMinScore =
+    typeof policy.minScore === 'number' &&
+    report.summary.score < policy.minScore;
+
+  const reasons: string[] = [];
+  if (failedThreshold) {
+    reasons.push(`Found issue(s) at or above severity "${failOn}".`);
+  }
+  if (failedMinScore) {
+    reasons.push(
+      `Security score ${report.summary.score}/100 is below minimum required ${policy.minScore}/100.`
+    );
+  }
+
+  return {
+    passed: !failedThreshold && !failedMinScore,
+    failedThreshold,
+    failedMinScore,
+    reasons,
+  };
+}
+
+/** Creates a default `node-security-check.config.json` in `rootDir` if absent. */
+export function initConfigFile(rootDir: string): InitConfigResult {
+  const resolvedRoot = resolve(rootDir);
+  const filePath = join(resolvedRoot, DEFAULT_CONFIG_FILENAMES[0]);
+  if (existsSync(filePath)) {
+    return { created: false, filePath };
+  }
+
+  const template: NodeSecurityConfig = {
+    ignoreRules: [],
+    ignorePaths: ['scripts', 'fixtures'],
+    failOn: 'high',
+    minScore: 70,
+    customRules: [],
+  };
+
+  writeFileSync(filePath, `${JSON.stringify(template, null, 2)}\n`, 'utf8');
+  return { created: true, filePath };
+}
+
+function resolveBaseline(
+  rootDir: string,
+  options: ScanOptions,
+  fileConfig: NodeSecurityConfig
+): SecurityBaseline | null {
+  if (options.baseline) {
+    return options.baseline;
+  }
+  const baselineRef = options.baselinePath ?? fileConfig.baseline;
+  if (!baselineRef) {
+    return null;
+  }
+  return loadBaseline(resolve(rootDir, baselineRef));
 }
 
 /** Scans a Node.js backend repository for vulnerabilities and returns a scored report. */
@@ -170,12 +252,17 @@ export function scanNodeProject(options: ScanOptions): ScanReport {
     ...(options.ignorePaths ?? []),
   ];
 
+  const customRules: CustomRuleConfig[] = [
+    ...(fileConfig.customRules ?? []),
+    ...(options.customRules ?? []),
+  ];
+
   const profile = detectNodeProject(rootDir);
   const files = discoverProjectFiles(rootDir, ignorePaths);
 
   const allFindings: SecurityFinding[] = [];
   for (const file of files) {
-    const fileFindings = scanSingleFile(file, profile);
+    const fileFindings = scanSingleFile(file, profile, customRules);
     for (const finding of fileFindings) {
       const normalizedId = finding.ruleId.toUpperCase();
       if (ignoreRules.has(normalizedId)) {
@@ -200,10 +287,25 @@ export function scanNodeProject(options: ScanOptions): ScanReport {
     return a.line - b.line;
   });
 
+  const activeBaseline = resolveBaseline(rootDir, options, fileConfig);
+  let reportedFindings = allFindings;
+  let baselinedCount: number | undefined;
+
+  if (activeBaseline) {
+    const filtered = filterFindingsByBaseline(allFindings, activeBaseline);
+    reportedFindings = filtered.findings;
+    baselinedCount = filtered.baselinedCount;
+  }
+
   const durationMs = Date.now() - startedAt;
   return {
     profile,
-    findings: allFindings,
-    summary: buildSummary(allFindings, files.length, durationMs),
+    findings: reportedFindings,
+    summary: buildSummary(
+      reportedFindings,
+      files.length,
+      durationMs,
+      baselinedCount
+    ),
   };
 }

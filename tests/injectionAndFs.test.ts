@@ -66,4 +66,30 @@ describe('Node.js injection, SSRF & filesystem rules', () => {
     const findings = runInjectionAndFsRules(makeCtx('src/safe.ts', code));
     expect(findings).toHaveLength(0);
   });
+
+  it('detects NoSQL injection via raw req.body/req.query or $where without flagging Array.find', () => {
+    const vulnerableCode = `
+      async function searchUsers(req: any, res: any) {
+        const users = await User.find(req.query);
+        const one = await User.findOne(req.body);
+        const evalQuery = await User.find({ $where: req.query.expr });
+        return res.json({ users, one, evalQuery });
+      }
+    `;
+    const vulnFindings = runInjectionAndFsRules(
+      makeCtx('src/users.ts', vulnerableCode)
+    );
+    const noSqlFindings = vulnFindings.filter((f) => f.ruleId === 'NODE015');
+    expect(noSqlFindings).toHaveLength(3);
+
+    const safeCode = `
+      async function safeSearch(req: any, items: Array<{ id: string }>) {
+        const match = items.find((item) => item.id === req.params.id);
+        const user = await User.findOne({ id: String(req.params.id) });
+        return { match, user };
+      }
+    `;
+    const safeFindings = runInjectionAndFsRules(makeCtx('src/safeUsers.ts', safeCode));
+    expect(safeFindings).toHaveLength(0);
+  });
 });

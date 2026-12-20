@@ -24,6 +24,12 @@ const SOURCE_EXTENSIONS = new Set([
 
 const TEST_FILE_PATTERN = /\.(test|spec)\.[jt]sx?$/i;
 
+const IGNORED_ENV_TEMPLATES = new Set([
+  '.env.example',
+  '.env.sample',
+  '.env.template',
+]);
+
 function classifyFile(
   absolutePath: string,
   relativePath: string
@@ -36,7 +42,7 @@ function classifyFile(
   if (name === 'Dockerfile' || /^Dockerfile\./.test(name)) {
     return 'dockerfile';
   }
-  if (/^\.env(\..+)?$/.test(name) && name !== '.env.example') {
+  if (/^\.env(\..+)?$/.test(name) && !IGNORED_ENV_TEMPLATES.has(name)) {
     return 'env';
   }
 

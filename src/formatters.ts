@@ -1,5 +1,6 @@
 import { RULE_MAP } from './rules/catalog.js';
 import type { ScanReport, SecurityFinding, Severity } from './types.js';
+import { PACKAGE_VERSION } from './version.js';
 
 const ANSI = {
   reset: '\x1b[0m',
@@ -87,6 +88,16 @@ export function formatPrettyReport(
     `Findings: ${summary.total} total (${summary.critical} critical, ${summary.high} high, ${summary.medium} medium, ${summary.low} low)`,
   ];
 
+  if (typeof summary.baselinedCount === 'number' && summary.baselinedCount > 0) {
+    out.push(
+      colorize(
+        `Baseline: ${summary.baselinedCount} known finding(s) suppressed by baseline`,
+        ANSI.dim,
+        useColor
+      )
+    );
+  }
+
   if (findings.length === 0) {
     out.push(
       '',
@@ -167,7 +178,7 @@ export function formatSarifReport(report: ScanReport): string {
         tool: {
           driver: {
             name: 'node-security-check',
-            version: '0.1.0',
+            version: PACKAGE_VERSION,
             rules,
           },
         },
@@ -192,4 +203,70 @@ export function formatSarifReport(report: ScanReport): string {
   };
 
   return JSON.stringify(sarif, null, 2);
+}
+
+function escapeMarkdownCell(value: string): string {
+  return value.replace(/\|/g, '\\|').replace(/\r?\n/g, ' ');
+}
+
+/** Formats a scan report as GitHub-flavored Markdown suitable for PR comments and CI job summaries. */
+export function formatMarkdownReport(report: ScanReport): string {
+  const { profile, findings, summary } = report;
+  const projectName = profile.packageName ?? 'Node.js Backend';
+  const stack = profile.frameworks.join(', ');
+  const lines: string[] = [
+    `## node-security-check Report — \`${escapeMarkdownCell(projectName)}\``,
+    '',
+    `- **Detected Stack**: \`${stack}\``,
+    `- **Security Score**: **${summary.score}/100** (Grade **${summary.grade}**)`,
+    `- **Files Scanned**: ${summary.filesScanned} (${summary.durationMs}ms)`,
+  ];
+
+  if (typeof summary.baselinedCount === 'number' && summary.baselinedCount > 0) {
+    lines.push(`- **Baselined Suppressions**: ${summary.baselinedCount}`);
+  }
+
+  lines.push(
+    '',
+    '| Critical | High | Medium | Low | Fixable | Total |',
+    '| :---: | :---: | :---: | :---: | :---: | :---: |',
+    `| ${summary.critical} | ${summary.high} | ${summary.medium} | ${summary.low} | ${summary.fixable} | ${summary.total} |`,
+    ''
+  );
+
+  if (findings.length === 0) {
+    lines.push('> No backend security issues detected.');
+    return `${lines.join('\n')}\n`;
+  }
+
+  lines.push(
+    '### Findings',
+    '',
+    '| Severity | Rule | Location | Issue | Auto-Fix |',
+    '| :--- | :--- | :--- | :--- | :---: |'
+  );
+
+  for (const finding of findings) {
+    const loc = `\`${finding.filePath}:${finding.line}:${finding.column}\``;
+    const autoFixBadge = finding.autoFix ? 'Yes' : '—';
+    lines.push(
+      `| **${finding.severity.toUpperCase()}** | \`${escapeMarkdownCell(finding.ruleId)}\` | ${loc} | ${escapeMarkdownCell(finding.message)} | ${autoFixBadge} |`
+    );
+  }
+
+  lines.push('', '<details>', '<summary>Remediation Details</summary>', '');
+  findings.forEach((finding, index) => {
+    lines.push(
+      `#### ${index + 1}. [${finding.severity.toUpperCase()}] ${finding.ruleId} — ${finding.title}`,
+      `- **Location**: \`${finding.filePath}:${finding.line}:${finding.column}\``,
+      `- **Recommendation**: ${finding.recommendation}`
+    );
+    if (finding.fixExample) {
+      lines.push('', '```ts', finding.fixExample, '```');
+    }
+    lines.push('');
+  });
+  lines.push('</details>');
+
+  return `${lines.join('\n')}\n`;
 }

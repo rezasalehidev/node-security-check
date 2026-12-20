@@ -62,6 +62,12 @@ export function isDynamicStringExpression(node: ts.Node | undefined): boolean {
   return false;
 }
 
+const REQUEST_INPUT_PATTERN =
+  /\b(?:(?:req|request|ctx)\.(?:body|query|params|headers)|(?:c|ctx)\.req\.(?:query|param|header|json|parseBody))\b/;
+
+const DIRECT_REQUEST_COLLECTION_PATTERN =
+  /^(?:req|request|ctx)\.(?:body|query|params)$/;
+
 /** Returns true if an expression references HTTP request user input (`req.body/query/params/headers`). */
 export function referencesRequestInput(
   node: ts.Node | undefined,
@@ -71,7 +77,18 @@ export function referencesRequestInput(
     return false;
   }
   const text = node.getText(sourceFile);
-  return /\b(?:req|request|ctx)\.(?:body|query|params|headers)\b/.test(text);
+  return REQUEST_INPUT_PATTERN.test(text);
+}
+
+/** Returns true when an expression directly passes an entire request collection object (e.g. `req.body` or `req.query`). */
+export function isDirectRequestCollection(
+  node: ts.Node | undefined,
+  sourceFile: ts.SourceFile
+): boolean {
+  if (!node) {
+    return false;
+  }
+  return DIRECT_REQUEST_COLLECTION_PATTERN.test(node.getText(sourceFile).trim());
 }
 
 /** Extracts an object literal property by name. */
